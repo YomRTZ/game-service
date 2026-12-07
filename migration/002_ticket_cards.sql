@@ -1,0 +1,2 @@
+ALTER TABLE match_tickets
+ADD COLUMN IF NOT EXISTS card_data JSONB;
