@@ -2,10 +2,14 @@ const { randomUUID } = require('node:crypto');
 const redis = require('../config/redis');
 const pool = require('../config/database');
 const { createBallSequence, getBallLetter } = require('../domain/bingoBalls');
+const {
+  createInitialSessionState,
+  getPhaseDeadline,
+  advanceExpiredEntryPhase,
+} = require('../domain/sessionPhases');
 
 const ACTIVE_SESSIONS_KEY = 'game:active_sessions';
 const SESSION_TTL_SECONDS = 60 * 60;
-const COUNTDOWN_SECONDS = 30;
 const BALL_INTERVAL_MS = 3500;
 const instanceId = randomUUID();
 let tickInProgress = false;
@@ -38,6 +42,8 @@ async function getLobbySnapshot(sessionId) {
     sessionId: Number(sessionId),
     status: state?.status || 'WAITING',
     countdownEndsAt: state?.countdownEndsAt || null,
+    entryEndsAt: state?.entryEndsAt || null,
+    selectionEndsAt: state?.selectionEndsAt || null,
     playersCount: players.length,
     cartelas: Array.from({ length: 100 }, (_, index) => ({
       number: index + 1,
@@ -60,69 +66,43 @@ async function broadcastLobby(io, sessionId) {
 }
 
 async function registerSession({ sessionId, roomId, stakeAmount, commissionPercent, createdAt }) {
-  const initialState = {
+  const initialState = createInitialSessionState({
     sessionId,
     roomId,
     stakeAmount,
     commissionPercent,
-    status: 'WAITING',
     createdAt,
-    countdownEndsAt: null,
-  };
+  });
   await redis.set(stateKey(sessionId), JSON.stringify(initialState), {
     NX: true,
     EX: SESSION_TTL_SECONDS,
   });
-  return readState(sessionId);
+  let state = await readState(sessionId);
+  if (state?.status === 'COUNTDOWN') {
+    state = {
+      ...state,
+      status: 'SELECTING',
+      selectionEndsAt: state.countdownEndsAt,
+    };
+    await writeState(sessionId, state);
+  } else if (state?.status === 'WAITING' && !Number.isFinite(state.entryEndsAt)) {
+    state = createInitialSessionState({
+      sessionId: state.sessionId,
+      roomId: state.roomId,
+      stakeAmount: state.stakeAmount,
+      commissionPercent: state.commissionPercent,
+      createdAt,
+    });
+    await writeState(sessionId, state);
+  }
+  if (state && ['WAITING', 'SELECTING', 'PLAYING'].includes(state.status)) {
+    await redis.sAdd(ACTIVE_SESSIONS_KEY, String(sessionId));
+  }
+  return state;
 }
 
 async function refreshSession(io, sessionId) {
   return broadcastLobby(io, sessionId);
-}
-
-async function startCountdown(io, sessionId) {
-  const now = Date.now();
-  const result = await redis.eval(
-    `local value = redis.call('GET', KEYS[1])
-     if not value then return 'SESSION_MISSING' end
-     local state = cjson.decode(value)
-     if state.status ~= 'WAITING' then return value end
-     if redis.call('HLEN', KEYS[2]) == 0 then return 'NO_PLAYERS' end
-     state.status = 'COUNTDOWN'
-     state.startedAt = tonumber(ARGV[1])
-     state.countdownEndsAt = tonumber(ARGV[1]) + tonumber(ARGV[2]) * 1000
-     local updated = cjson.encode(state)
-     redis.call('SET', KEYS[1], updated, 'EX', ARGV[3])
-     redis.call('SADD', KEYS[3], ARGV[4])
-     return updated`,
-    {
-      keys: [
-        stateKey(sessionId),
-        `session:${sessionId}:players`,
-        ACTIVE_SESSIONS_KEY,
-      ],
-      arguments: [
-        String(now),
-        String(COUNTDOWN_SECONDS),
-        String(SESSION_TTL_SECONDS),
-        String(sessionId),
-      ],
-    }
-  );
-  if (result === 'SESSION_MISSING') {
-    const error = new Error('Game session has not been registered.');
-    error.status = 404;
-    throw error;
-  }
-  if (result === 'NO_PLAYERS') {
-    const error = new Error('A player must join before the countdown can start.');
-    error.status = 409;
-    throw error;
-  }
-
-  const updated = JSON.parse(result);
-  await broadcastLobby(io, sessionId);
-  return updated;
 }
 
 async function saveMatch(state, players) {
@@ -176,10 +156,18 @@ async function lockInRoomService(sessionId) {
     error.status = response.status;
     throw error;
   }
+  return body;
 }
 
 async function lockAndStart(io, sessionId, state) {
-  await lockInRoomService(sessionId);
+  const { expiredPlayers = [] } = await lockInRoomService(sessionId);
+  for (const player of expiredPlayers) {
+    const { telegramId, refunded } = player;
+    io.to(`player:${telegramId}`).emit('session:entry-expired', {
+      sessionId: Number(sessionId),
+      refunded,
+    });
+  }
   const playerValues = await redis.hVals(`session:${sessionId}:players`);
   if (!playerValues.length) {
     const closed = { ...state, status: 'CANCELLED', countdownEndsAt: null };
@@ -209,6 +197,7 @@ async function lockAndStart(io, sessionId, state) {
     sessionId: Number(sessionId),
     matchId,
     cartelas: lobby.cartelas,
+    playerIds: players.map((player) => player.telegramId),
   });
   for (const player of players) {
     io.to(`player:${player.telegramId}`).emit('game:card', {
@@ -310,23 +299,38 @@ async function tick(io) {
       for (const sessionId of sessions) {
         try {
           const state = await readState(sessionId);
-          if (!state || !['COUNTDOWN', 'PLAYING'].includes(state.status)) {
+          if (!state || !['WAITING', 'SELECTING', 'PLAYING'].includes(state.status)) {
             await redis.sRem(ACTIVE_SESSIONS_KEY, sessionId);
             continue;
           }
 
-          if (state.status === 'COUNTDOWN') {
-            const secondsRemaining = Math.max(0, Math.ceil((state.countdownEndsAt - Date.now()) / 1000));
+          if (state.status === 'WAITING' || state.status === 'SELECTING') {
+            const phaseDeadline = getPhaseDeadline(state);
+            if (!Number.isFinite(phaseDeadline)) {
+              await redis.sRem(ACTIVE_SESSIONS_KEY, sessionId);
+              continue;
+            }
+            const secondsRemaining = Math.max(0, Math.ceil((phaseDeadline - Date.now()) / 1000));
+            if (state.status === 'WAITING' && secondsRemaining === 0) {
+              const nextState = advanceExpiredEntryPhase(state);
+              await writeState(sessionId, nextState);
+              await broadcastLobby(io, sessionId);
+              continue;
+            }
+            if (state.status === 'SELECTING' && secondsRemaining === 0) {
+              await lockAndStart(io, sessionId, state);
+              continue;
+            }
             if (state.lastCountdownSecond !== secondsRemaining) {
               const nextState = { ...state, lastCountdownSecond: secondsRemaining };
               await writeState(sessionId, nextState);
               io.to(sessionRoom(sessionId)).emit('lobby:countdown', {
                 sessionId: Number(sessionId),
+                status: state.status,
                 secondsRemaining,
-                countdownEndsAt: state.countdownEndsAt,
+                countdownEndsAt: phaseDeadline,
               });
             }
-            if (secondsRemaining === 0) await lockAndStart(io, sessionId, state);
           } else if (Date.now() >= state.nextBallAt) {
             await callNextBall(io, sessionId, state);
           }
@@ -350,7 +354,6 @@ function startScheduler(io) {
 module.exports = {
   registerSession,
   refreshSession,
-  startCountdown,
   joinSession: async (io, socket, sessionId, telegramId) => {
     const state = await readState(sessionId);
     if (!state) throw new Error('Game session does not exist.');
