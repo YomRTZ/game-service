@@ -16,10 +16,11 @@ function createInternalRoutes(io) {
 
   router.post('/sessions/register', async (req, res, next) => {
     try {
-      const { sessionId, roomId, stakeAmount, commissionPercent, createdAt } = req.body;
+      const { sessionId, roomId, stakeAmount, createdAt } = req.body;
+      const commissionPercent = Number(req.body.commissionPercent);
       if (!Number.isInteger(sessionId) || !Number.isInteger(roomId) ||
           ![10, 20, 50, 100].includes(stakeAmount) ||
-          !Number.isFinite(commissionPercent)) {
+          !Number.isFinite(commissionPercent) || commissionPercent < 0 || commissionPercent > 100) {
         return res.status(400).json({ error: 'Invalid game session registration.' });
       }
       const state = await registerSession({

@@ -70,7 +70,7 @@ async function registerSession({ sessionId, roomId, stakeAmount, commissionPerce
     sessionId,
     roomId,
     stakeAmount,
-    commissionPercent,
+    commissionPercent: Number(commissionPercent),
     createdAt,
   });
   await redis.set(stateKey(sessionId), JSON.stringify(initialState), {
