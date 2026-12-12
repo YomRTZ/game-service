@@ -6,7 +6,10 @@ function createInitialSessionState(session, now = Date.now()) {
     ? Number.NaN
     : new Date(session.createdAt).getTime();
   const entryStartsAt = Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : now;
-  const entryEndsAt = entryStartsAt + ENTRY_WINDOW_MS;
+  // If the session was created in the past (e.g. service was sleeping), reset the
+  // entry window from now so it is never already-expired on first registration.
+  const effectiveStart = entryStartsAt < now ? now : entryStartsAt;
+  const entryEndsAt = effectiveStart + ENTRY_WINDOW_MS;
 
   return {
     sessionId: session.sessionId,

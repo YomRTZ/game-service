@@ -91,7 +91,17 @@ async function registerSession({ sessionId, roomId, stakeAmount, commissionPerce
       roomId: state.roomId,
       stakeAmount: state.stakeAmount,
       commissionPercent: state.commissionPercent,
-      createdAt,
+      createdAt: null, // force reset from now
+    });
+    await writeState(sessionId, state);
+  } else if (state?.status === 'WAITING' && Number.isFinite(state.entryEndsAt) && state.entryEndsAt < Date.now()) {
+    // Timer already expired before any player joined — reset from now
+    state = createInitialSessionState({
+      sessionId: state.sessionId,
+      roomId: state.roomId,
+      stakeAmount: state.stakeAmount,
+      commissionPercent: state.commissionPercent,
+      createdAt: null,
     });
     await writeState(sessionId, state);
   }

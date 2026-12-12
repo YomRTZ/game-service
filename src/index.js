@@ -103,6 +103,13 @@ io.on('connection', (socket) => {
   });
 });
 
+function startKeepAlive(port) {
+  const interval = 4 * 60 * 1000; // ping every 4 minutes
+  setInterval(() => {
+    fetch(`http://127.0.0.1:${port}/health`).catch(() => {});
+  }, interval);
+}
+
 async function start() {
   for (const name of ['INTERNAL_API_KEY', 'PLAYER_SERVICE_URL', 'ROOM_SERVICE_URL']) {
     if (!process.env[name]) throw new Error(`${name} is required.`);
@@ -112,6 +119,7 @@ async function start() {
   server.listen(PORT, () => {
     console.log(`game-service running on port ${PORT}`);
     startScheduler(io);
+    startKeepAlive(PORT);
   });
 }
 
