@@ -6,7 +6,9 @@ const pool = require('./config/database');
 const runMigrations = require('./config/runMigrations');
 const createInternalRoutes = require('./routes/internalRoutes');
 const { joinSession, watchSession, startScheduler } = require('./services/gameManager');
+const dotenv = require('dotenv');
 
+dotenv.config();
 const app = express();
 const server = createServer(app);
 const PORT = Number(process.env.PORT || 3003);
