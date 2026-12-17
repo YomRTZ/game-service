@@ -3,6 +3,7 @@ const requireInternalKey = require('../middleware/requireInternalKey');
 const {
   registerSession,
   refreshSession,
+  cancelSession,
 } = require('../services/gameManager');
 
 function validSessionId(value) {
@@ -42,6 +43,17 @@ function createInternalRoutes(io) {
       if (!sessionId) return res.status(400).json({ error: 'Invalid session ID.' });
       const lobby = await refreshSession(io, sessionId);
       res.json({ sessionId, playersCount: lobby.playersCount });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.post('/sessions/:sessionId/cancel', async (req, res, next) => {
+    try {
+      const sessionId = validSessionId(req.params.sessionId);
+      if (!sessionId) return res.status(400).json({ error: 'Invalid session ID.' });
+      await cancelSession(io, sessionId);
+      res.json({ sessionId, status: 'CANCELLED' });
     } catch (error) {
       next(error);
     }

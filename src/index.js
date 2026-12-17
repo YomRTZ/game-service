@@ -1,11 +1,20 @@
 const express = require('express');
 const { createServer } = require('node:http');
 const { Server } = require('socket.io');
+const { createAdapter } = require('@socket.io/redis-adapter');
+const pinoHttp = require('pino-http');
 const redis = require('./config/redis');
+const { createPubSubClient } = require('./config/redisPubSub');
 const pool = require('./config/database');
 const runMigrations = require('./config/runMigrations');
 const createInternalRoutes = require('./routes/internalRoutes');
 const { joinSession, watchSession, startScheduler } = require('./services/gameManager');
+
+const logger = pinoHttp({
+  name: 'game-service',
+  level: process.env.LOG_LEVEL || 'info',
+  autoLogging: { ignore: (req) => req.url === '/health' },
+});
 
 const app = express();
 const server = createServer(app);
@@ -21,12 +30,21 @@ const allowedOrigins = [...new Set([
   }
 }).filter(Boolean))];
 
+// Create pub/sub clients before constructing the Server so they can be
+// passed to createAdapter(). They are connected in start() below.
+const pubClient = createPubSubClient();
+const subClient = pubClient.duplicate();
+
 const io = new Server(server, {
   cors: { origin: allowedOrigins, methods: ['GET', 'POST'] },
   path: '/socket.io/',
+  // Tune ping to give mobile clients on slow connections more headroom
+  pingInterval: 25_000,
+  pingTimeout:  30_000,
 });
 
 app.disable('x-powered-by');
+app.use(logger);
 app.use(express.json({ limit: '32kb' }));
 app.use((req, res, next) => {
   const origin = req.get('Origin');
@@ -103,40 +121,45 @@ io.on('connection', (socket) => {
   });
 });
 
-function startKeepAlive(port) {
-  const interval = 4 * 60 * 1000; // ping every 4 minutes
-  setInterval(() => {
-    fetch(`http://127.0.0.1:${port}/health`).catch(() => {});
-  }, interval);
-}
-
 async function start() {
   for (const name of ['INTERNAL_API_KEY', 'PLAYER_SERVICE_URL', 'ROOM_SERVICE_URL']) {
     if (!process.env[name]) throw new Error(`${name} is required.`);
   }
-  await redis.connect();
+  // Connect all three Redis clients concurrently
+  await Promise.all([redis.connect(), pubClient.connect(), subClient.connect()]);
+  // Attach the Redis adapter so Socket.IO events are broadcast across all
+  // instances via Redis pub/sub
+  io.adapter(createAdapter(pubClient, subClient));
   await runMigrations();
   server.listen(PORT, () => {
     console.log(`game-service running on port ${PORT}`);
     startScheduler(io);
-    startKeepAlive(PORT);
   });
 }
 
 start().catch(async (error) => {
   console.error('[game-service] Startup error:', error);
-  await redis.quit().catch(() => {});
-  await pool.end().catch(() => {});
+  await Promise.all([
+    redis.quit().catch(() => {}),
+    pubClient.quit().catch(() => {}),
+    subClient.quit().catch(() => {}),
+    pool.end().catch(() => {}),
+  ]);
   process.exit(1);
 });
 
-process.once('SIGINT', () => {
-  io.close();
-  redis.quit().catch((error) => console.error('[game-service] Redis shutdown failed:', error));
-  pool.end().catch((error) => console.error('[game-service] PostgreSQL shutdown failed:', error));
-});
-process.once('SIGTERM', () => {
-  io.close();
-  redis.quit().catch((error) => console.error('[game-service] Redis shutdown failed:', error));
-  pool.end().catch((error) => console.error('[game-service] PostgreSQL shutdown failed:', error));
-});
+function shutdown(signal) {
+  console.log(`[game-service] ${signal} received — shutting down gracefully`);
+  server.close(() => {
+    io.close();
+    Promise.all([
+      redis.quit().catch((err) => console.error('[game-service] Redis shutdown failed:', err)),
+      pubClient.quit().catch((err) => console.error('[game-service] Redis pub shutdown failed:', err)),
+      subClient.quit().catch((err) => console.error('[game-service] Redis sub shutdown failed:', err)),
+      pool.end().catch((err) => console.error('[game-service] PostgreSQL shutdown failed:', err)),
+    ]).then(() => process.exit(0));
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+process.once('SIGINT',  () => shutdown('SIGINT'));
+process.once('SIGTERM', () => shutdown('SIGTERM'));
