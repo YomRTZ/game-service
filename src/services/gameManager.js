@@ -48,6 +48,28 @@ async function getLobbySnapshot(sessionId) {
     redis.hVals(`session:${sessionId}:players`),
   ]);
   const occupiedCartelas = new Set(reservations.map(Number));
+
+  let winners = null;
+  if (state?.status === 'FINISHED') {
+    // First try Redis (populated by settleWinners at game-end, fastest path).
+    if (Array.isArray(state.winners) && state.winners.length > 0) {
+      winners = state.winners;
+    } else {
+      // Fall back to DB — covers restarts where Redis TTL expired.
+      try {
+        const result = await pool.query(
+          `SELECT winners FROM matches WHERE session_id = $1 AND status = 'FINISHED'`,
+          [sessionId]
+        );
+        if (result.rows[0]?.winners) {
+          winners = result.rows[0].winners;
+        }
+      } catch (e) {
+        console.error(`[game-service] Could not load winners for session ${sessionId}:`, e.message);
+      }
+    }
+  }
+
   return {
     sessionId: Number(sessionId),
     status: state?.status || 'WAITING',
@@ -55,6 +77,7 @@ async function getLobbySnapshot(sessionId) {
     entryEndsAt: state?.entryEndsAt || null,
     selectionEndsAt: state?.selectionEndsAt || null,
     playersCount: players.length,
+    winners,
     cartelas: Array.from({ length: 100 }, (_, index) => ({
       number: index + 1,
       occupied: occupiedCartelas.has(index + 1),
@@ -152,10 +175,10 @@ async function saveMatch(state, players) {
 
     for (const player of players) {
       await client.query(
-        `INSERT INTO match_tickets (match_id, telegram_id, cartela_number, card_data)
-         VALUES ($1, $2, $3, $4::jsonb)
+        `INSERT INTO match_tickets (match_id, telegram_id, cartela_number, card_data, first_name)
+         VALUES ($1, $2, $3, $4::jsonb, $5)
          ON CONFLICT (match_id, cartela_number) DO NOTHING`,
-        [matchId, player.telegramId, player.cartelaNumber, JSON.stringify(player.card)]
+        [matchId, player.telegramId, player.cartelaNumber, JSON.stringify(player.card), player.firstName || '']
       );
     }
     await client.query('COMMIT');
@@ -282,35 +305,6 @@ async function settleWinners(io, sessionId, state, matchId, prizePool, winningPl
     // Still close the game; a manual reconciliation can retry later.
   }
 
-  // Persist winners to the matches table.
-  const winnerTelegramIds = winningPlayers.map((p) => p.telegramId);
-  const winnerCartelas   = winningPlayers.map((p) => p.cartelaNumber);
-  await pool.query(
-    `UPDATE matches
-     SET status              = 'FINISHED',
-         finished_at         = CURRENT_TIMESTAMP,
-         called_numbers      = $2,
-         winner_telegram_id  = $3,
-         winning_cartela     = $4
-     WHERE session_id = $1`,
-    [
-      sessionId,
-      calledNumbers,
-      winnerTelegramIds[0],          // primary winner (first alphabetically / by draw order)
-      winnerCartelas[0],
-    ]
-  );
-
-  // Mark session closed in DB and room-service.
-  const finishedState = { ...state, status: 'FINISHED', finishedAt: Date.now() };
-  delete finishedState.ballSequence;
-  await writeState(sessionId, finishedState);
-  await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
-  await completeInRoomService(sessionId);
-  await markFinished(sessionId).catch((e) =>
-    console.error(`[game-service] markFinished DB error session ${sessionId}:`, e)
-  );
-
   // Build the public winner payload (balances come from credit results).
   const balanceMap = Object.fromEntries(
     creditResults.map((r) => [r.telegramId, r.balance])
@@ -326,17 +320,48 @@ async function settleWinners(io, sessionId, state, matchId, prizePool, winningPl
     };
   });
 
+  // The DB-safe shape (no newBalance — that's ephemeral wallet data).
+  const winnersForDb = winnersPayload.map(({ telegramId, firstName, cartelaNumber, prize }) => ({
+    telegramId, firstName, cartelaNumber, prize,
+  }));
+
+  // Persist winners to the matches table — full array in JSONB + legacy single-winner columns.
+  const winnerTelegramIds = winningPlayers.map((p) => p.telegramId);
+  const winnerCartelas   = winningPlayers.map((p) => p.cartelaNumber);
+  await pool.query(
+    `UPDATE matches
+     SET status              = 'FINISHED',
+         finished_at         = CURRENT_TIMESTAMP,
+         called_numbers      = $2,
+         winner_telegram_id  = $3,
+         winning_cartela     = $4,
+         winners             = $5::jsonb
+     WHERE session_id = $1`,
+    [
+      sessionId,
+      calledNumbers,
+      winnerTelegramIds[0],
+      winnerCartelas[0],
+      JSON.stringify(winnersForDb),
+    ]
+  );
+
+  // Mark session closed in DB and room-service.
+  const finishedState = { ...state, status: 'FINISHED', finishedAt: Date.now(), winners: winnersForDb };
+  delete finishedState.ballSequence;
+  await writeState(sessionId, finishedState);
+  await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
+  await completeInRoomService(sessionId);
+  await markFinished(sessionId).catch((e) =>
+    console.error(`[game-service] markFinished DB error session ${sessionId}:`, e)
+  );
+
   // Emit to the whole room first, then personalised to each winner.
   io.to(sessionRoom(sessionId)).emit('game:winners', {
     sessionId: Number(sessionId),
     matchId,
     calledNumbers,
-    winners: winnersPayload.map(({ telegramId, firstName, cartelaNumber, prize }) => ({
-      telegramId,
-      firstName,
-      cartelaNumber,
-      prize,
-    })),
+    winners: winnersForDb,
   });
   for (const w of winnersPayload) {
     io.to(`player:${w.telegramId}`).emit('game:you-won', {
@@ -791,4 +816,5 @@ module.exports = {
     return state;
   },
   startScheduler,
+  readState,
 };

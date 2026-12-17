@@ -122,7 +122,7 @@ async function getActiveSessions() {
  */
 async function getSessionPlayers(sessionId) {
   const result = await pool.query(
-    `SELECT mt.telegram_id, mt.cartela_number, mt.card_data, rsp.stake_amount
+    `SELECT mt.telegram_id, mt.cartela_number, mt.card_data, mt.first_name, rsp.stake_amount
      FROM match_tickets mt
      JOIN matches m ON m.id = mt.match_id
      LEFT JOIN room_session_players rsp
@@ -132,6 +132,7 @@ async function getSessionPlayers(sessionId) {
   );
   return result.rows.map((r) => ({
     telegramId: r.telegram_id,
+    firstName: r.first_name || '',
     cartelaNumber: r.cartela_number,
     card: r.card_data,
     stakeAmount: Number(r.stake_amount),

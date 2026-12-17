@@ -1,9 +1,11 @@
 const express = require('express');
+const pool = require('../config/database');
 const requireInternalKey = require('../middleware/requireInternalKey');
 const {
   registerSession,
   refreshSession,
   cancelSession,
+  readState,
 } = require('../services/gameManager');
 
 function validSessionId(value) {
@@ -54,6 +56,25 @@ function createInternalRoutes(io) {
       if (!sessionId) return res.status(400).json({ error: 'Invalid session ID.' });
       await cancelSession(io, sessionId);
       res.json({ sessionId, status: 'CANCELLED' });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.get('/sessions/:sessionId/winners', async (req, res, next) => {
+    try {
+      const sessionId = validSessionId(req.params.sessionId);
+      if (!sessionId) return res.status(400).json({ error: 'Invalid session ID.' });
+      // Try Redis first (fast path), then fall back to DB.
+      const state = await readState(sessionId);
+      if (state?.winners) {
+        return res.json({ sessionId, winners: state.winners });
+      }
+      const result = await pool.query(
+        `SELECT winners FROM matches WHERE session_id = $1 AND status = 'FINISHED'`,
+        [sessionId]
+      );
+      res.json({ sessionId, winners: result.rows[0]?.winners || null });
     } catch (error) {
       next(error);
     }
