@@ -236,6 +236,28 @@ async function completeInRoomService(sessionId) {
   }
 }
 
+async function reopenInRoomService(sessionId) {
+  try {
+    const response = await fetch(
+      `${process.env.ROOM_SERVICE_URL}/internal/sessions/${sessionId}/reopen`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Internal-Api-Key': process.env.INTERNAL_API_KEY,
+        },
+        body: '{}',
+      }
+    );
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      console.error(`[game-service] Could not reopen session ${sessionId} in room-service: ${body.error || response.status}`);
+    }
+  } catch (error) {
+    console.error(`[game-service] Reopen-session request failed for ${sessionId}:`, error);
+  }
+}
+
 function pushPhaseToRoomService(sessionId, phase) {
   fetch(
     `${process.env.ROOM_SERVICE_URL}/internal/sessions/${sessionId}/phase`,
@@ -658,6 +680,7 @@ async function tick(io) {
                     lastCountdownSecond: null,
                   };
                   await writeState(sessionId, soloState);
+                  await reopenInRoomService(sessionId);
                   await broadcastLobby(io, sessionId);
                   const solo = JSON.parse(playerValues[0]);
                   io.to(`player:${solo.telegramId}`).emit('session:solo-player', {
