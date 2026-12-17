@@ -7,6 +7,7 @@ const {
   createInitialSessionState,
   getPhaseDeadline,
   advanceExpiredEntryPhase,
+  CARTELA_SELECTION_WINDOW_MS,
 } = require('../domain/sessionPhases');
 const {
   insertGameSession,
@@ -403,6 +404,47 @@ async function lockAndStart(io, sessionId, state) {
   }
 
   const players = playerValues.map((value) => JSON.parse(value));
+
+  // ── Solo-player guard ────────────────────────────────────────────────────
+  // A game needs at least 2 players with a cartela selected. If only 1 made it
+  // through, restart the SELECTING window so more players can join, and notify
+  // the lone player so they can decide to wait or leave.
+  const selectedPlayers = players.filter((p) => p.cartelaNumber !== null && p.card !== null);
+  if (selectedPlayers.length < 2) {
+    const selectionEndsAt = Date.now() + CARTELA_SELECTION_WINDOW_MS;
+    const extendedState = {
+      ...state,
+      status: 'SELECTING',
+      selectionEndsAt,
+      countdownEndsAt: selectionEndsAt,
+      lastCountdownSecond: null,
+    };
+    await writeState(sessionId, extendedState);
+    await markSelecting(sessionId, selectionEndsAt).catch((e) =>
+      console.error(`[game-service] markSelecting (solo retry) DB error session ${sessionId}:`, e)
+    );
+    pushPhaseToRoomService(sessionId, { selectionEndsAt });
+    await broadcastLobby(io, sessionId);
+    // Notify the solo player personally so they can choose to wait or leave.
+    if (selectedPlayers.length === 1) {
+      io.to(`player:${selectedPlayers[0].telegramId}`).emit('session:solo-player', {
+        sessionId: Number(sessionId),
+        selectionEndsAt,
+      });
+    } else {
+      // No one selected — cancel.
+      const closed = { ...state, status: 'CANCELLED', countdownEndsAt: null };
+      await writeState(sessionId, closed);
+      await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
+      await completeInRoomService(sessionId);
+      await markCancelled(sessionId).catch((e) =>
+        console.error(`[game-service] markCancelled DB error session ${sessionId}:`, e)
+      );
+      pushPhaseToRoomService(sessionId, { cancelledAt: Date.now() });
+      io.to(sessionRoom(sessionId)).emit('session:cancelled', { sessionId });
+    }
+    return;
+  }
   const matchId = await saveMatch(state, players);
   const ballSequence = createBallSequence();
   const nextState = {
