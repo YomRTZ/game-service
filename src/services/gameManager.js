@@ -315,20 +315,25 @@ async function settleWinners(io, sessionId, state, matchId, prizePool, winningPl
   const balanceMap = Object.fromEntries(
     creditResults.map((r) => [r.telegramId, r.balance])
   );
-  const winnersPayload = winners.map((w) => ({
-    telegramId: w.telegramId,
-    cartelaNumber: winningPlayers.find((p) => p.telegramId === w.telegramId)?.cartelaNumber,
-    prize: w.amount,
-    newBalance: balanceMap[w.telegramId] ?? null,
-  }));
+  const winnersPayload = winners.map((w) => {
+    const player = winningPlayers.find((p) => p.telegramId === w.telegramId);
+    return {
+      telegramId: w.telegramId,
+      firstName: player?.firstName || '',
+      cartelaNumber: player?.cartelaNumber,
+      prize: w.amount,
+      newBalance: balanceMap[w.telegramId] ?? null,
+    };
+  });
 
   // Emit to the whole room first, then personalised to each winner.
   io.to(sessionRoom(sessionId)).emit('game:winners', {
     sessionId: Number(sessionId),
     matchId,
     calledNumbers,
-    winners: winnersPayload.map(({ telegramId, cartelaNumber, prize }) => ({
+    winners: winnersPayload.map(({ telegramId, firstName, cartelaNumber, prize }) => ({
       telegramId,
+      firstName,
       cartelaNumber,
       prize,
     })),
