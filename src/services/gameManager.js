@@ -8,6 +8,7 @@ const {
   getPhaseDeadline,
   advanceExpiredEntryPhase,
   CARTELA_SELECTION_WINDOW_MS,
+  ENTRY_WINDOW_MS,
 } = require('../domain/sessionPhases');
 const {
   insertGameSession,
@@ -644,6 +645,39 @@ async function tick(io) {
             }
             const secondsRemaining = Math.max(0, Math.ceil((phaseDeadline - Date.now()) / 1000));
             if (state.status === 'WAITING' && secondsRemaining === 0) {
+              // Check if only 1 player is in the room before opening cartela selection.
+              const playerValues = await redis.hVals(`session:${sessionId}:players`);
+              if (playerValues.length < 2) {
+                if (playerValues.length === 1) {
+                  // Restart the WAITING timer and notify the solo player.
+                  const entryEndsAt = Date.now() + ENTRY_WINDOW_MS;
+                  const soloState = {
+                    ...state,
+                    entryEndsAt,
+                    countdownEndsAt: entryEndsAt,
+                    lastCountdownSecond: null,
+                  };
+                  await writeState(sessionId, soloState);
+                  await broadcastLobby(io, sessionId);
+                  const solo = JSON.parse(playerValues[0]);
+                  io.to(`player:${solo.telegramId}`).emit('session:solo-player', {
+                    sessionId: Number(sessionId),
+                    entryEndsAt,
+                  });
+                } else {
+                  // No players — cancel.
+                  const closed = { ...state, status: 'CANCELLED', countdownEndsAt: null };
+                  await writeState(sessionId, closed);
+                  await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
+                  await completeInRoomService(sessionId);
+                  await markCancelled(sessionId).catch((e) =>
+                    console.error(`[game-service] markCancelled DB error session ${sessionId}:`, e)
+                  );
+                  pushPhaseToRoomService(sessionId, { cancelledAt: Date.now() });
+                  io.to(sessionRoom(sessionId)).emit('session:cancelled', { sessionId: Number(sessionId) });
+                }
+                continue;
+              }
               const nextState = advanceExpiredEntryPhase(state);
               await writeState(sessionId, nextState);
               await markSelecting(sessionId, nextState.selectionEndsAt).catch((e) =>
