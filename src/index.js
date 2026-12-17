@@ -62,6 +62,46 @@ app.use((req, res, next) => {
 
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 app.use('/internal', createInternalRoutes(io));
+
+// Public leaderboard — returns top 10 players by win count for today / week / month.
+app.get('/api/games/leaderboard', async (req, res, next) => {
+  try {
+    const period = req.query.period;
+    const allowed = ['today', 'week', 'month'];
+    if (!allowed.includes(period)) {
+      return res.status(400).json({ error: 'period must be today, week, or month.' });
+    }
+    const interval = period === 'today' ? '1 day' : period === 'week' ? '7 days' : '30 days';
+    const result = await pool.query(
+      `SELECT
+         w->>'telegramId'    AS telegram_id,
+         w->>'firstName'     AS first_name,
+         COUNT(*)::int       AS wins,
+         SUM((w->>'prize')::numeric)::numeric AS total_prize
+       FROM matches m,
+            jsonb_array_elements(m.winners) AS w
+       WHERE m.status    = 'FINISHED'
+         AND m.winners   IS NOT NULL
+         AND m.finished_at >= NOW() - $1::interval
+       GROUP BY w->>'telegramId', w->>'firstName'
+       ORDER BY wins DESC, total_prize DESC
+       LIMIT 10`,
+      [interval]
+    );
+    res.json({
+      period,
+      players: result.rows.map((row, i) => ({
+        rank: i + 1,
+        telegramId: row.telegram_id,
+        name: row.first_name || 'Player',
+        wins: row.wins,
+        totalPrize: Number(row.total_prize),
+      })),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
 app.use((error, _req, res, _next) => {
   const status = error.status || 500;
   if (status === 500) console.error('[game-service] Request error:', error);
