@@ -1,12 +1,16 @@
+'use strict';
+
+// internalRoutes.js — internal HTTP glue for the game-service; logic lives in use-cases/repositories.
+
 const express = require('express');
-const pool = require('../config/database');
 const requireInternalKey = require('../middleware/requireInternalKey');
 const {
   registerSession,
   refreshSession,
   cancelSession,
   readState,
-} = require('../services/gameManager');
+} = require('../use-cases/gameUseCases');
+const { getSessionWinners } = require('../repositories/matchRepository');
 
 function validSessionId(value) {
   const sessionId = Number(value);
@@ -17,6 +21,7 @@ function createInternalRoutes(io) {
   const router = express.Router();
   router.use(requireInternalKey);
 
+  // Register (or re-confirm) a session pushed by the room-service.
   router.post('/sessions/register', async (req, res, next) => {
     try {
       const { sessionId, roomId, stakeAmount, createdAt } = req.body;
@@ -39,6 +44,7 @@ function createInternalRoutes(io) {
     }
   });
 
+  // Re-broadcast the lobby snapshot for a session.
   router.post('/sessions/:sessionId/refresh', async (req, res, next) => {
     try {
       const sessionId = validSessionId(req.params.sessionId);
@@ -50,6 +56,7 @@ function createInternalRoutes(io) {
     }
   });
 
+  // Cancel a session that has not started playing yet.
   router.post('/sessions/:sessionId/cancel', async (req, res, next) => {
     try {
       const sessionId = validSessionId(req.params.sessionId);
@@ -61,20 +68,14 @@ function createInternalRoutes(io) {
     }
   });
 
+  // Winners for a session: Redis state first, DB fallback.
   router.get('/sessions/:sessionId/winners', async (req, res, next) => {
     try {
       const sessionId = validSessionId(req.params.sessionId);
       if (!sessionId) return res.status(400).json({ error: 'Invalid session ID.' });
-      // Try Redis first (fast path), then fall back to DB.
       const state = await readState(sessionId);
-      if (state?.winners) {
-        return res.json({ sessionId, winners: state.winners });
-      }
-      const result = await pool.query(
-        `SELECT winners FROM matches WHERE session_id = $1 AND status = 'FINISHED'`,
-        [sessionId]
-      );
-      res.json({ sessionId, winners: result.rows[0]?.winners || null });
+      const winners = state?.winners ?? await getSessionWinners(sessionId);
+      res.json({ sessionId, winners });
     } catch (error) {
       next(error);
     }

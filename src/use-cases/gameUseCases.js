@@ -1,6 +1,6 @@
+// gameUseCases.js — game-service business logic; depends on Redis state, domain rules, repositories, and serviceClients only.
 const { randomUUID } = require('node:crypto');
 const redis = require('../config/redis');
-const pool = require('../config/database');
 const { createBallSequence, getBallLetter } = require('../domain/bingoBalls');
 const { hasWon } = require('../domain/winDetection');
 const {
@@ -19,6 +19,22 @@ const {
   getActiveSessions,
   getSessionPlayers,
 } = require('../repositories/sessionRepository');
+const {
+  getMatchPrizePool,
+  saveMatchWithTickets,
+  saveCalledNumbers,
+  recordCalledNumbers,
+  recordWinners,
+  finishMatchRow,
+  getSessionWinners,
+} = require('../repositories/matchRepository');
+const {
+  lockRoomSession,
+  reopenRoomSession,
+  completeRoomSession,
+  pushPhaseToRoom,
+  creditWinners: creditWinnersInPlayerService,
+} = require('../services/serviceClients');
 
 const ACTIVE_SESSIONS_KEY = 'game:active_sessions';
 const SESSION_TTL_SECONDS = 60 * 60;
@@ -59,13 +75,8 @@ async function getLobbySnapshot(sessionId) {
     } else {
       // Fall back to DB — covers restarts where Redis TTL expired.
       try {
-        const result = await pool.query(
-          `SELECT winners FROM matches WHERE session_id = $1 AND status = 'FINISHED'`,
-          [sessionId]
-        );
-        if (result.rows[0]?.winners) {
-          winners = result.rows[0].winners;
-        }
+        const dbWinners = await getSessionWinners(sessionId);
+        if (dbWinners) winners = dbWinners;
       } catch (e) {
         console.error(`[game-service] Could not load winners for session ${sessionId}:`, e.message);
       }
@@ -152,7 +163,7 @@ async function registerSession({ sessionId, roomId, stakeAmount, commissionPerce
     entryEndsAt: state.entryEndsAt,
   });
   // Push entry window timestamps back to room-service (fire-and-forget).
-  pushPhaseToRoomService(state.sessionId, { entryEndsAt: state.entryEndsAt });
+  pushPhaseToRoom(state.sessionId, { entryEndsAt: state.entryEndsAt });
   return state;
 }
 
@@ -161,153 +172,16 @@ async function refreshSession(io, sessionId) {
 }
 
 async function saveMatch(state, players) {
-  const client = await pool.connect();
-  try {
-    await client.query('BEGIN');
-    const totalStake = players.reduce((sum, player) => sum + Number(player.stakeAmount), 0);
-    const prizePool = totalStake * (1 - Number(state.commissionPercent) / 100);
-    await client.query(
-      `INSERT INTO matches (session_id, room_id, prize_pool, status)
-       VALUES ($1, $2, $3, 'PLAYING')
-       ON CONFLICT (session_id) DO NOTHING`,
-      [state.sessionId, state.roomId, prizePool]
-    );
-    const match = await client.query('SELECT id FROM matches WHERE session_id = $1', [state.sessionId]);
-    const matchId = match.rows[0].id;
-
-    for (const player of players) {
-      await client.query(
-        `INSERT INTO match_tickets (match_id, telegram_id, cartela_number, card_data, first_name)
-         VALUES ($1, $2, $3, $4::jsonb, $5)
-         ON CONFLICT (match_id, cartela_number) DO NOTHING`,
-        [matchId, player.telegramId, player.cartelaNumber, JSON.stringify(player.card), player.firstName || '']
-      );
-    }
-    await client.query('COMMIT');
-    return matchId;
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    client.release();
-  }
+  const totalStake = players.reduce((sum, player) => sum + Number(player.stakeAmount), 0);
+  const prizePool  = totalStake * (1 - Number(state.commissionPercent) / 100);
+  return saveMatchWithTickets({
+    sessionId: state.sessionId,
+    roomId:    state.roomId,
+    prizePool,
+    players,
+  });
 }
 
-async function lockInRoomService(sessionId) {
-  const response = await fetch(
-    `${process.env.ROOM_SERVICE_URL}/internal/sessions/${sessionId}/lock`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Api-Key': process.env.INTERNAL_API_KEY,
-      },
-      body: '{}',
-    }
-  );
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(body.error || `Room service returned ${response.status}.`);
-    error.status = response.status;
-    throw error;
-  }
-  return body;
-}
-
-async function completeInRoomService(sessionId) {
-  try {
-    const response = await fetch(
-      `${process.env.ROOM_SERVICE_URL}/internal/sessions/${sessionId}/complete`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Internal-Api-Key': process.env.INTERNAL_API_KEY,
-        },
-        body: '{}',
-      }
-    );
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}));
-      console.error(`[game-service] Could not complete session ${sessionId} in room-service: ${body.error || response.status}`);
-    }
-  } catch (error) {
-    console.error(`[game-service] Complete-session request failed for ${sessionId}:`, error);
-  }
-}
-
-async function reopenInRoomService(sessionId) {
-  try {
-    const response = await fetch(
-      `${process.env.ROOM_SERVICE_URL}/internal/sessions/${sessionId}/reopen`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Internal-Api-Key': process.env.INTERNAL_API_KEY,
-        },
-        body: '{}',
-      }
-    );
-    if (!response.ok) {
-      const body = await response.json().catch(() => ({}));
-      console.error(`[game-service] Could not reopen session ${sessionId} in room-service: ${body.error || response.status}`);
-    }
-  } catch (error) {
-    console.error(`[game-service] Reopen-session request failed for ${sessionId}:`, error);
-  }
-}
-
-function pushPhaseToRoomService(sessionId, phase) {
-  fetch(
-    `${process.env.ROOM_SERVICE_URL}/internal/sessions/${sessionId}/phase`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Api-Key': process.env.INTERNAL_API_KEY,
-      },
-      body: JSON.stringify(phase),
-    }
-  ).catch((err) =>
-    console.error(`[game-service] pushPhase failed for session ${sessionId}:`, err.message)
-  );
-}
-
-/**
- * creditWinnersInPlayerService
- *
- * Calls the player-service /internal/wallet/wins endpoint to credit
- * WIN_CREDIT transactions.  Returns the array of credit results.
- */
-async function creditWinnersInPlayerService(matchId, winners) {
-  const response = await fetch(
-    `${process.env.PLAYER_SERVICE_URL}/internal/wallet/wins`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Internal-Api-Key': process.env.INTERNAL_API_KEY,
-      },
-      body: JSON.stringify({ matchId, winners }),
-    }
-  );
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const error = new Error(body.error || `Player service returned ${response.status} crediting winners.`);
-    error.status = response.status;
-    throw error;
-  }
-  return body.results || [];
-}
-
-/**
- * settleWinners
- *
- * Given a match and the list of winning players, splits the prize pool
- * equally, credits every winner's wallet, records the winners on the
- * matches row, emits game:winners, and closes the session.
- */
 async function settleWinners(io, sessionId, state, matchId, prizePool, winningPlayers, calledNumbers) {
   const count = winningPlayers.length;
   // Split to 2 decimal places; first winner gets any remainder cent.
@@ -324,8 +198,7 @@ async function settleWinners(io, sessionId, state, matchId, prizePool, winningPl
   let creditResults = [];
   try {
     creditResults = await creditWinnersInPlayerService(matchId, winners);
-  } catch (err) {
-    console.error(`[game-service] Failed to credit winners for match ${matchId}:`, err);
+  } catch (err) {    console.error(`[game-service] Failed to credit winners for match ${matchId}:`, err);
     // Still close the game; a manual reconciliation can retry later.
   }
 
@@ -352,30 +225,20 @@ async function settleWinners(io, sessionId, state, matchId, prizePool, winningPl
   // Persist winners to the matches table — full array in JSONB + legacy single-winner columns.
   const winnerTelegramIds = winningPlayers.map((p) => p.telegramId);
   const winnerCartelas   = winningPlayers.map((p) => p.cartelaNumber);
-  await pool.query(
-    `UPDATE matches
-     SET status              = 'FINISHED',
-         finished_at         = CURRENT_TIMESTAMP,
-         called_numbers      = $2,
-         winner_telegram_id  = $3,
-         winning_cartela     = $4,
-         winners             = $5::jsonb
-     WHERE session_id = $1`,
-    [
-      sessionId,
-      calledNumbers,
-      winnerTelegramIds[0],
-      winnerCartelas[0],
-      JSON.stringify(winnersForDb),
-    ]
-  );
+  await recordWinners({
+    sessionId,
+    calledNumbers,
+    winnerTelegramId: winnerTelegramIds[0],
+    winningCartela:    winnerCartelas[0],
+    winners:           winnersForDb,
+  });
 
   // Mark session closed in DB and room-service.
   const finishedState = { ...state, status: 'FINISHED', finishedAt: Date.now(), winners: winnersForDb };
   delete finishedState.ballSequence;
   await writeState(sessionId, finishedState);
   await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
-  await completeInRoomService(sessionId);
+  await completeRoomSession(sessionId);
   await markFinished(sessionId).catch((e) =>
     console.error(`[game-service] markFinished DB error session ${sessionId}:`, e)
   );
@@ -404,7 +267,7 @@ async function settleWinners(io, sessionId, state, matchId, prizePool, winningPl
 }
 
 async function lockAndStart(io, sessionId, state) {
-  const { expiredPlayers = [] } = await lockInRoomService(sessionId);
+  const { expiredPlayers = [] } = await lockRoomSession(sessionId);
   for (const player of expiredPlayers) {
     const { telegramId, refunded } = player;
     io.to(`player:${telegramId}`).emit('session:entry-expired', {
@@ -417,18 +280,18 @@ async function lockAndStart(io, sessionId, state) {
     const closed = { ...state, status: 'CANCELLED', countdownEndsAt: null };
     await writeState(sessionId, closed);
     await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
-    await completeInRoomService(sessionId);
+    await completeRoomSession(sessionId);
     await markCancelled(sessionId).catch((e) =>
       console.error(`[game-service] markCancelled DB error session ${sessionId}:`, e)
     );
-    pushPhaseToRoomService(sessionId, { cancelledAt: Date.now() });
+    pushPhaseToRoom(sessionId, { cancelledAt: Date.now() });
     io.to(sessionRoom(sessionId)).emit('session:cancelled', { sessionId });
     return;
   }
 
   const players = playerValues.map((value) => JSON.parse(value));
 
-  // ── Solo-player guard ────────────────────────────────────────────────────
+  // Solo-player guard
   // A game needs at least 2 players with a cartela selected. If only 1 made it
   // through, restart the SELECTING window so more players can join, and notify
   // the lone player so they can decide to wait or leave.
@@ -446,7 +309,7 @@ async function lockAndStart(io, sessionId, state) {
     await markSelecting(sessionId, selectionEndsAt).catch((e) =>
       console.error(`[game-service] markSelecting (solo retry) DB error session ${sessionId}:`, e)
     );
-    pushPhaseToRoomService(sessionId, { selectionEndsAt });
+    pushPhaseToRoom(sessionId, { selectionEndsAt });
     await broadcastLobby(io, sessionId);
     // Notify the solo player personally so they can choose to wait or leave.
     if (selectedPlayers.length === 1) {
@@ -459,11 +322,11 @@ async function lockAndStart(io, sessionId, state) {
       const closed = { ...state, status: 'CANCELLED', countdownEndsAt: null };
       await writeState(sessionId, closed);
       await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
-      await completeInRoomService(sessionId);
+      await completeRoomSession(sessionId);
       await markCancelled(sessionId).catch((e) =>
         console.error(`[game-service] markCancelled DB error session ${sessionId}:`, e)
       );
-      pushPhaseToRoomService(sessionId, { cancelledAt: Date.now() });
+      pushPhaseToRoom(sessionId, { cancelledAt: Date.now() });
       io.to(sessionRoom(sessionId)).emit('session:cancelled', { sessionId });
     }
     return;
@@ -485,7 +348,7 @@ async function lockAndStart(io, sessionId, state) {
   await markPlaying(sessionId, ballSequence).catch((e) =>
     console.error(`[game-service] markPlaying DB error session ${sessionId}:`, e)
   );
-  pushPhaseToRoomService(sessionId, { lockedAt: Date.now(), playerCount: players.length });
+  pushPhaseToRoom(sessionId, { lockedAt: Date.now(), playerCount: players.length });
 
   const lobby = await getLobbySnapshot(sessionId);
   io.to(sessionRoom(sessionId)).emit('session:locked', lobby);
@@ -515,7 +378,7 @@ async function callNextBall(io, sessionId, state) {
   const calledNumbers = [...(state.calledNumbers || []), number];
   const isFinalBall = calledNumbers.length === 75;
 
-  // ── Win detection ────────────────────────────────────────────────────────
+  // Win detection
   // Load every player's card from Redis (already there from lockAndStart).
   const playerValues = await redis.hVals(`session:${sessionId}:players`);
   const calledSet = new Set(calledNumbers);
@@ -526,18 +389,10 @@ async function callNextBall(io, sessionId, state) {
 
   if (winningPlayers.length) {
     // Fetch the prize pool from the match row.
-    const matchRow = await pool.query(
-      'SELECT id, prize_pool FROM matches WHERE session_id = $1',
-      [sessionId]
-    );
-    const matchId   = matchRow.rows[0]?.id;
-    const prizePool = Number(matchRow.rows[0]?.prize_pool ?? 0);
+    const { matchId, prizePool } = await getMatchPrizePool(sessionId);
 
     // Persist the final called-numbers list before settling.
-    await pool.query(
-      `UPDATE matches SET called_numbers = $1 WHERE session_id = $2`,
-      [calledNumbers, sessionId]
-    );
+    await saveCalledNumbers(sessionId, calledNumbers);
 
     // Emit the last ball before announcing winners.
     io.to(sessionRoom(sessionId)).emit('game:ball-called', {
@@ -563,16 +418,8 @@ async function callNextBall(io, sessionId, state) {
     await settleWinners(io, sessionId, nextState, matchId, prizePool, winningPlayers, calledNumbers);
     return;
   }
-  // ── No winners this ball ─────────────────────────────────────────────────
-
-  await pool.query(
-    `UPDATE matches
-     SET called_numbers = $1,
-         status = CASE WHEN $2 THEN 'FINISHED' ELSE status END,
-         finished_at = CASE WHEN $2 THEN CURRENT_TIMESTAMP ELSE finished_at END
-     WHERE session_id = $3`,
-    [calledNumbers, isFinalBall, sessionId]
-  );
+  // No winners this ball
+  await recordCalledNumbers(sessionId, calledNumbers, isFinalBall);
 
   const nextState = {
     ...state,
@@ -597,7 +444,7 @@ async function callNextBall(io, sessionId, state) {
 
   if (isFinalBall) {
     await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
-    await completeInRoomService(sessionId);
+    await completeRoomSession(sessionId);
     await markFinished(sessionId).catch((e) =>
       console.error(`[game-service] markFinished DB error session ${sessionId}:`, e)
     );
@@ -609,16 +456,12 @@ async function callNextBall(io, sessionId, state) {
 }
 
 async function finishMatch(io, sessionId, state) {
-  await pool.query(
-    `UPDATE matches SET status = 'FINISHED', finished_at = CURRENT_TIMESTAMP
-     WHERE session_id = $1 AND status = 'PLAYING'`,
-    [sessionId]
-  );
+  await finishMatchRow(sessionId);
   const finishedState = { ...state, status: 'FINISHED', finishedAt: Date.now() };
   delete finishedState.ballSequence;
   await writeState(sessionId, finishedState);
   await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
-  await completeInRoomService(sessionId);
+  await completeRoomSession(sessionId);
   await markFinished(sessionId).catch((e) =>
     console.error(`[game-service] markFinished DB error session ${sessionId}:`, e)
   );
@@ -680,7 +523,7 @@ async function tick(io) {
                     lastCountdownSecond: null,
                   };
                   await writeState(sessionId, soloState);
-                  await reopenInRoomService(sessionId);
+                  await reopenRoomSession(sessionId);
                   await broadcastLobby(io, sessionId);
                   const solo = JSON.parse(playerValues[0]);
                   io.to(`player:${solo.telegramId}`).emit('session:solo-player', {
@@ -692,11 +535,11 @@ async function tick(io) {
                   const closed = { ...state, status: 'CANCELLED', countdownEndsAt: null };
                   await writeState(sessionId, closed);
                   await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
-                  await completeInRoomService(sessionId);
+                  await completeRoomSession(sessionId);
                   await markCancelled(sessionId).catch((e) =>
                     console.error(`[game-service] markCancelled DB error session ${sessionId}:`, e)
                   );
-                  pushPhaseToRoomService(sessionId, { cancelledAt: Date.now() });
+                  pushPhaseToRoom(sessionId, { cancelledAt: Date.now() });
                   io.to(sessionRoom(sessionId)).emit('session:cancelled', { sessionId: Number(sessionId) });
                 }
                 continue;
@@ -706,7 +549,7 @@ async function tick(io) {
               await markSelecting(sessionId, nextState.selectionEndsAt).catch((e) =>
                 console.error(`[game-service] markSelecting DB error session ${sessionId}:`, e)
               );
-              pushPhaseToRoomService(sessionId, { selectionEndsAt: nextState.selectionEndsAt });
+              pushPhaseToRoom(sessionId, { selectionEndsAt: nextState.selectionEndsAt });
               await broadcastLobby(io, sessionId);
               continue;
             }
@@ -739,14 +582,7 @@ async function tick(io) {
   }
 }
 
-/**
- * recoverSessions
- *
- * On startup, load any WAITING / SELECTING / PLAYING sessions from the DB and
- * re-hydrate Redis so the scheduler can resume without missing a beat.
- * This makes the game-service resilient to restarts — Redis is rebuilt from
- * the durable DB record rather than being treated as the source of truth.
- */
+// Rehydrate Redis from the durable DB rows for every live session after a restart.
 async function recoverSessions() {
   const rows = await getActiveSessions();
   if (!rows.length) return;
@@ -862,11 +698,11 @@ module.exports = {
     const closed = { ...state, status: 'CANCELLED', countdownEndsAt: null };
     await writeState(sessionId, closed);
     await redis.sRem(ACTIVE_SESSIONS_KEY, String(sessionId));
-    await completeInRoomService(sessionId);
+    await completeRoomSession(sessionId);
     await markCancelled(sessionId).catch((e) =>
       console.error(`[game-service] markCancelled DB error session ${sessionId}:`, e)
     );
-    pushPhaseToRoomService(sessionId, { cancelledAt: Date.now() });
+    pushPhaseToRoom(sessionId, { cancelledAt: Date.now() });
     io.to(sessionRoom(sessionId)).emit('session:cancelled', {
       sessionId: Number(sessionId),
       reason: 'player_left',
